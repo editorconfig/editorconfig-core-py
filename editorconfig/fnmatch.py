@@ -20,6 +20,7 @@ Changes to original fnmatch module:
 import os
 import re
 from re import Pattern
+from typing import Optional
 
 
 __all__ = ["fnmatch", "fnmatchcase", "translate"]
@@ -112,6 +113,68 @@ def fnmatchcase(name: str, pat: str) -> bool:
     return pattern_matched
 
 
+def parse_brackets(pat: str, index: int) -> Optional[tuple[str, int]]:
+    """Translate the bracket expression that starts just before INDEX.
+
+    Return its regular expression and the index after its closing "]", or
+    None if there is no closing "]".
+    """
+
+    length = len(pat)
+    negation = pat[index:(index + 1)] if pat[index:(index + 1)] in ('!', '^') else ''
+    index += len(negation)
+    chars: list[tuple[str, bool]] = []  # Each character, and if it is escaped
+    # A "]" right after "[" or "[!" does not close the expression
+    while index < length and (pat[index] != ']' or not chars):
+        is_escaped = pat[index] == '\\' and index + 1 < length
+        if is_escaped:
+            index += 1
+        chars.append((pat[index], is_escaped))
+        index += 1
+    if index >= length:
+        return None
+    index += 1
+
+    if ('/', False) in chars:
+        # A path separator can't be in a set, so match the text literally
+        text = ''.join(char for char, _ in chars)
+        return re.escape('[%s%s]' % (negation, text)), index
+
+    members = ''
+    pos = 0
+    while pos < len(chars):
+        low = chars[pos][0]
+        if pos + 2 < len(chars) and chars[pos + 1] == ('-', False):
+            high = chars[pos + 2][0]
+            # A reversed range is empty (and an error in a regular expression)
+            if low <= high:
+                members += '%s-%s' % (re.escape(low), re.escape(high))
+            pos += 3
+        else:
+            members += re.escape(low)
+            pos += 1
+    if not members:
+        return ('.' if negation else '(?!)'), index
+    return '[%s%s]' % ('^' if negation else '', members), index
+
+
+def find_brackets(pat: str) -> dict[int, tuple[str, int]]:
+    """Map the start of each bracket expression to its parse_brackets() result."""
+
+    brackets = {}
+    index = 0
+    while index < len(pat):
+        if pat[index] == '[':
+            parsed = parse_brackets(pat, index + 1)
+            if parsed is None:
+                break  # There is no closing "]" for a later "[" either
+            brackets[index] = parsed
+            index = parsed[1]
+        else:
+            index += 2 if pat[index] == '\\' else 1
+    return brackets
+
+
 def translate(pat: str, nested: bool = False) -> tuple[str, list[tuple[int, int]]]:
     """Translate a shell PATTERN to a regular expression.
 
@@ -120,11 +183,17 @@ def translate(pat: str, nested: bool = False) -> tuple[str, list[tuple[int, int]
 
     index, length = 0, len(pat)  # Current index and length of pattern
     brace_level = 0
-    in_brackets = False
     result = ''
     is_escaped = False
-    matching_braces = (len(LEFT_BRACE.findall(pat)) ==
-                       len(RIGHT_BRACE.findall(pat)))
+    brackets = find_brackets(pat)
+    # Braces inside brackets are literal characters
+    outside, end = [], 0
+    for start, (_, next_index) in brackets.items():
+        outside.append(pat[end:start])
+        end = next_index
+    brace_pat = ' '.join(outside + [pat[end:]])
+    matching_braces = (len(LEFT_BRACE.findall(brace_pat)) ==
+                       len(RIGHT_BRACE.findall(brace_pat)))
     numeric_groups = []
     while index < length:
         current_char = pat[index]
@@ -137,38 +206,9 @@ def translate(pat: str, nested: bool = False) -> tuple[str, list[tuple[int, int]
                 result += '[^/]*'
         elif current_char == '?':
             result += '[^/]'
-        elif current_char == '[':
-            if in_brackets:
-                result += '\\['
-            else:
-                pos = index
-                has_slash = False
-                while pos < length and pat[pos] != ']':
-                    if pat[pos] == '/' and pat[pos-1] != '\\':
-                        has_slash = True
-                        break
-                    pos += 1
-                if has_slash:
-                    result += '\\[' + pat[index:(pos + 1)]
-                    index = pos + 1
-                else:
-                    if index < length and pat[index] in '!^':
-                        index += 1
-                        result += '[^'
-                    else:
-                        result += '['
-                    in_brackets = True
-        elif current_char == '-':
-            if in_brackets:
-                result += current_char
-            else:
-                result += '\\' + current_char
-        elif current_char == ']':
-            if in_brackets and pat[index-2] == '\\':
-                result += '\\]'
-            else:
-                result += current_char
-                in_brackets = False
+        elif index - 1 in brackets:
+            bracket_result, index = brackets[index - 1]
+            result += bracket_result
         elif current_char == '{':
             pos = index
             has_comma = False
